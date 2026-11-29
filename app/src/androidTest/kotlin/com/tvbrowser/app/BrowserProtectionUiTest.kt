@@ -1,7 +1,14 @@
 package com.tvbrowser.app
 
 import android.content.Context
+import android.graphics.Bitmap
 import android.view.KeyEvent
+import android.view.View
+import android.view.ViewGroup
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebView
+import android.webkit.WebViewClient
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.assertHasClickAction
@@ -24,6 +31,7 @@ import com.tvbrowser.core.common.PrefKeys
 import com.tvbrowser.core.common.SettingsRepository
 import com.tvbrowser.core.db.DbModule
 import com.tvbrowser.core.db.entity.TabEntity
+import com.tvbrowser.core.webview.TabWebViewFactory
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -89,9 +97,6 @@ class BrowserProtectionUiTest {
     }
 
     private fun openProtection(host: String) {
-        if (compose.onAllNodesWithTag("browser-address").fetchSemanticsNodes().isEmpty()) {
-            compose.onNodeWithTag("top-nav-browser").performClick()
-        }
         val boundAddress = hasTestTag("browser-address") and hasText(host, substring = true)
         val readyShield = shield and hasClickAction()
         compose.waitUntil(10_000) {
@@ -125,6 +130,48 @@ class BrowserProtectionUiTest {
         compose.waitForIdle()
     }
 
+    private fun loadOfflinePage(url: String) {
+        val title = "Protection fixture"
+        var view: WebView? = null
+        compose.onNodeWithTag("top-nav-browser").performClick()
+        compose.waitUntil(10_000) {
+            compose.runOnUiThread { view = findWebView(compose.activity.window.decorView) }
+            view != null
+        }
+        val webView = checkNotNull(view)
+        compose.runOnUiThread {
+            val client = TabWebViewFactory.clientOf(webView)
+            webView.webViewClient = object : WebViewClient() {
+                override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
+                    val blocked = client.shouldInterceptRequest(view, request)
+                    if (!request.isForMainFrame || request.url.toString() != url) return blocked
+                    val html = "<!doctype html><title>$title</title>"
+                    return WebResourceResponse("text/html", "UTF-8", html.byteInputStream())
+                }
+
+                override fun onPageStarted(view: WebView, url: String, favicon: Bitmap?) {
+                    client.onPageStarted(view, url, favicon)
+                }
+
+                override fun onPageFinished(view: WebView, url: String) {
+                    client.onPageFinished(view, url)
+                }
+            }
+            webView.loadUrl(url)
+        }
+        compose.waitUntil(10_000) {
+            var complete = false
+            compose.runOnUiThread { complete = webView.title == title && webView.progress == 100 }
+            complete
+        }
+    }
+
+    private fun findWebView(view: View): WebView? {
+        if (view is WebView) return view
+        if (view is ViewGroup) for (i in 0 until view.childCount) findWebView(view.getChildAt(i))?.let { return it }
+        return null
+    }
+
     private fun withFixture(block: (SettingsRepository, String, String) -> Unit) {
         val settings = SettingsRepository(app)
         val originalBlocking = runBlocking { settings.adblockEnabled.first() }
@@ -136,9 +183,10 @@ class BrowserProtectionUiTest {
             runBlocking {
                 settings.set(PrefKeys.AdblockEnabled, true)
                 settings.setSiteDesktop(url, true)
-                database.tabDao().upsert(TabEntity(id = id, url = url, title = "Protection fixture", lastActiveAt = Long.MAX_VALUE))
+                database.tabDao().upsert(TabEntity(id = id, url = "about:blank", lastActiveAt = Long.MAX_VALUE))
                 withTimeout(5_000) { settings.pagePreferences(url).first { it.desktopUa && it.adblockEnabled } }
             }
+            loadOfflinePage(url)
             block(settings, url, host)
         } finally {
             runCatching {

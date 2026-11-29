@@ -105,7 +105,7 @@ jobs:
           sudo apt-get install --yes --no-install-recommends xvfb x11-utils pulseaudio pulseaudio-utils \
             libxcb-cursor0 libxcb-icccm4 libxcb-keysyms1 libxcb-xinerama0 libxkbcommon-x11-0
           Xvfb :99 -screen 0 1920x1080x24 -nolisten tcp > "$RUNNER_TEMP/pebble-xvfb.log" 2>&1 &
-          for attempt in {1..20}; do
+          for _ in {1..20}; do
             if DISPLAY=:99 xdpyinfo > /dev/null 2>&1; then break; fi
             sleep 0.5
           done
@@ -132,7 +132,8 @@ jobs:
           profile: tv_1080p
           # CursorControllerScrollTest verifies the platform animator, so it must be enabled.
           disable-animations: false
-          emulator-options: -gpu swiftshader_indirect -no-snapshot -no-boot-anim ${{ matrix.api == 24 && '-writable-system' || '' }}
+          # Keep API 34 on GLES after graphics buffer errors preceded emulator disconnects.
+          emulator-options: -gpu swiftshader_indirect -no-snapshot -no-boot-anim ${{ matrix.api == 24 && '-writable-system' || '-feature -Vulkan' }}
           script: |
             if [ '${{ matrix.api }}' = 24 ]; then bash .github/scripts/configure-api24-audio.sh; fi
             adb shell dumpsys webviewupdate
