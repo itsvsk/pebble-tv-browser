@@ -1,12 +1,13 @@
 package com.tvbrowser.app
 
-import android.content.Context
 import android.graphics.Bitmap
+import android.net.Uri
 import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
+import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.compose.ui.semantics.SemanticsActions
@@ -32,6 +33,7 @@ import com.tvbrowser.core.common.SettingsRepository
 import com.tvbrowser.core.db.DbModule
 import com.tvbrowser.core.db.entity.TabEntity
 import com.tvbrowser.core.webview.TabWebViewFactory
+import com.tvbrowser.core.webview.UserAgents
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -41,11 +43,12 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import java.util.UUID
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 @RunWith(AndroidJUnit4::class)
 class BrowserProtectionUiTest {
     @get:Rule val compose = createAndroidComposeRule<MainActivity>()
-    private val app: Context get() = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext
     private val shield = hasContentDescription("Ad protection on") or hasContentDescription("Ad protection off or paused")
 
     @Test fun savedProtectionResetPreservesDesktopAndReturnsFocusToPersistentAction() = withFixture { settings, url, host ->
@@ -131,7 +134,9 @@ class BrowserProtectionUiTest {
     }
 
     private fun loadOfflinePage(url: String) {
-        val title = "Protection fixture"
+        val html = "<!doctype html><html><head><title>Protection fixture</title></head><body>Offline page</body></html>"
+        val fixtureHost = Uri.parse(url).host
+        val loaded = CountDownLatch(1)
         var view: WebView? = null
         compose.onNodeWithTag("top-nav-browser").performClick()
         compose.waitUntil(10_000) {
@@ -144,8 +149,7 @@ class BrowserProtectionUiTest {
             webView.webViewClient = object : WebViewClient() {
                 override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
                     val blocked = client.shouldInterceptRequest(view, request)
-                    if (!request.isForMainFrame || request.url.toString() != url) return blocked
-                    val html = "<!doctype html><title>$title</title>"
+                    if (!request.isForMainFrame || request.url.host != fixtureHost) return blocked
                     return WebResourceResponse("text/html", "UTF-8", html.byteInputStream())
                 }
 
@@ -155,15 +159,16 @@ class BrowserProtectionUiTest {
 
                 override fun onPageFinished(view: WebView, url: String) {
                     client.onPageFinished(view, url)
+                    if (Uri.parse(url).host == fixtureHost) loaded.countDown()
                 }
             }
-            webView.loadUrl(url)
+            webView.stopLoading()
+            // Legacy WebView restarts an in-flight load when the desktop user agent changes.
+            webView.settings.userAgentString = UserAgents.forMode(WebSettings.getDefaultUserAgent(webView.context), true)
+            webView.loadDataWithBaseURL(url, html, "text/html", "UTF-8", url)
         }
-        compose.waitUntil(10_000) {
-            var complete = false
-            compose.runOnUiThread { complete = webView.title == title && webView.progress == 100 }
-            complete
-        }
+        assertTrue("Offline protection document did not finish loading", loaded.await(10, TimeUnit.SECONDS))
+        compose.onNodeWithTag("browser-page-error").assertDoesNotExist()
     }
 
     private fun findWebView(view: View): WebView? {
@@ -173,12 +178,12 @@ class BrowserProtectionUiTest {
     }
 
     private fun withFixture(block: (SettingsRepository, String, String) -> Unit) {
-        val settings = SettingsRepository(app)
+        val settings = compose.activity.settingsRepository
         val originalBlocking = runBlocking { settings.adblockEnabled.first() }
         val host = "pebble-protection-fixture-${UUID.randomUUID()}.invalid"
         val url = "https://$host/"
         val id = UUID.randomUUID().toString()
-        val database = DbModule.database(app)
+        val database = DbModule.database(compose.activity.applicationContext)
         try {
             runBlocking {
                 settings.set(PrefKeys.AdblockEnabled, true)
