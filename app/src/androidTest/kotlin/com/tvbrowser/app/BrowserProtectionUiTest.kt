@@ -6,8 +6,8 @@ import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceError
 import android.webkit.WebResourceResponse
-import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.compose.ui.semantics.SemanticsActions
@@ -24,8 +24,10 @@ import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performImeAction
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performSemanticsAction
+import androidx.compose.ui.test.performTextReplacement
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.tvbrowser.core.common.PrefKeys
@@ -33,7 +35,6 @@ import com.tvbrowser.core.common.SettingsRepository
 import com.tvbrowser.core.db.DbModule
 import com.tvbrowser.core.db.entity.TabEntity
 import com.tvbrowser.core.webview.TabWebViewFactory
-import com.tvbrowser.core.webview.UserAgents
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -135,7 +136,7 @@ class BrowserProtectionUiTest {
 
     private fun loadOfflinePage(url: String) {
         val html = "<!doctype html><html><head><title>Protection fixture</title></head><body>Offline page</body></html>"
-        val fixtureHost = Uri.parse(url).host
+        val fixtureHost = checkNotNull(Uri.parse(url).host)
         val loaded = CountDownLatch(1)
         var view: WebView? = null
         compose.onNodeWithTag("top-nav-browser").performClick()
@@ -148,9 +149,13 @@ class BrowserProtectionUiTest {
             val client = TabWebViewFactory.clientOf(webView)
             webView.webViewClient = object : WebViewClient() {
                 override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
-                    val blocked = client.shouldInterceptRequest(view, request)
-                    if (!request.isForMainFrame || request.url.host != fixtureHost) return blocked
-                    return WebResourceResponse("text/html", "UTF-8", html.byteInputStream())
+                    client.shouldInterceptRequest(view, request)?.let { return it }
+                    if (request.url.host != fixtureHost) return null
+                    return if (request.isForMainFrame) {
+                        WebResourceResponse("text/html", "UTF-8", html.byteInputStream())
+                    } else {
+                        WebResourceResponse("text/plain", "UTF-8", ByteArray(0).inputStream())
+                    }
                 }
 
                 override fun onPageStarted(view: WebView, url: String, favicon: Bitmap?) {
@@ -161,13 +166,18 @@ class BrowserProtectionUiTest {
                     client.onPageFinished(view, url)
                     if (Uri.parse(url).host == fixtureHost) loaded.countDown()
                 }
+
+                override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
+                    client.onReceivedError(view, request, error)
+                }
             }
-            webView.stopLoading()
-            // Legacy WebView restarts an in-flight load when the desktop user agent changes.
-            webView.settings.userAgentString = UserAgents.forMode(WebSettings.getDefaultUserAgent(webView.context), true)
-            webView.loadDataWithBaseURL(url, html, "text/html", "UTF-8", url)
         }
-        assertTrue("Offline protection document did not finish loading", loaded.await(10, TimeUnit.SECONDS))
+        // Normal Browse navigation prepares the saved desktop agent before loading the document.
+        compose.onNodeWithTag("browser-address").performClick()
+        val editor = compose.onNodeWithTag("browser-address-editor", useUnmergedTree = true)
+        editor.performTextReplacement(url)
+        editor.performImeAction()
+        assertTrue("Offline protection document did not finish loading", loaded.await(15, TimeUnit.SECONDS))
         compose.onNodeWithTag("browser-page-error").assertDoesNotExist()
     }
 

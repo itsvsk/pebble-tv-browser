@@ -76,6 +76,7 @@ import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
@@ -85,6 +86,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.flow.first
+import androidx.compose.runtime.snapshotFlow
 
 @OptIn(ExperimentalTvMaterial3Api::class)
 @Composable
@@ -121,10 +124,16 @@ fun TabsOverviewScreen(
         }
     }
 
-    LaunchedEffect(vm) {
+    val windowInfo = LocalWindowInfo.current
+    LaunchedEffect(vm, windowInfo) {
         // Existing reopen history must not pull focus into the page when Tabs opens.
         vm.recentlyClosed.drop(1).collectLatest { closed ->
-            if (closed != null) { withFrameNanos { }; newTabFocusRequester.requestFocus() }
+            if (closed != null) {
+                // A closing dialog may still own the platform window after the tab is removed.
+                snapshotFlow { menuTab == null && !showCloseAll && windowInfo.isWindowFocused }.first { it }
+                withFrameNanos { }
+                newTabFocusRequester.requestFocus()
+            }
         }
     }
 
