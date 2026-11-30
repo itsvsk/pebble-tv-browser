@@ -1,7 +1,15 @@
 package com.tvbrowser.app
 
-import android.content.Context
+import android.graphics.Bitmap
+import android.net.Uri
 import android.view.KeyEvent
+import android.view.View
+import android.view.ViewGroup
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceError
+import android.webkit.WebResourceResponse
+import android.webkit.WebView
+import android.webkit.WebViewClient
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.assertHasClickAction
@@ -16,14 +24,17 @@ import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performImeAction
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performSemanticsAction
+import androidx.compose.ui.test.performTextReplacement
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.tvbrowser.core.common.PrefKeys
 import com.tvbrowser.core.common.SettingsRepository
 import com.tvbrowser.core.db.DbModule
 import com.tvbrowser.core.db.entity.TabEntity
+import com.tvbrowser.core.webview.TabWebViewFactory
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -33,11 +44,12 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import java.util.UUID
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 @RunWith(AndroidJUnit4::class)
 class BrowserProtectionUiTest {
     @get:Rule val compose = createAndroidComposeRule<MainActivity>()
-    private val app: Context get() = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext
     private val shield = hasContentDescription("Ad protection on") or hasContentDescription("Ad protection off or paused")
 
     @Test fun savedProtectionResetPreservesDesktopAndReturnsFocusToPersistentAction() = withFixture { settings, url, host ->
@@ -89,9 +101,6 @@ class BrowserProtectionUiTest {
     }
 
     private fun openProtection(host: String) {
-        if (compose.onAllNodesWithTag("browser-address").fetchSemanticsNodes().isEmpty()) {
-            compose.onNodeWithTag("top-nav-browser").performClick()
-        }
         val boundAddress = hasTestTag("browser-address") and hasText(host, substring = true)
         val readyShield = shield and hasClickAction()
         compose.waitUntil(10_000) {
@@ -125,20 +134,74 @@ class BrowserProtectionUiTest {
         compose.waitForIdle()
     }
 
+    private fun loadOfflinePage(url: String) {
+        val html = "<!doctype html><html><head><title>Protection fixture</title></head><body>Offline page</body></html>"
+        val fixtureHost = checkNotNull(Uri.parse(url).host)
+        val loaded = CountDownLatch(1)
+        var view: WebView? = null
+        compose.onNodeWithTag("top-nav-browser").performClick()
+        compose.waitUntil(10_000) {
+            compose.runOnUiThread { view = findWebView(compose.activity.window.decorView) }
+            view != null
+        }
+        val webView = checkNotNull(view)
+        compose.runOnUiThread {
+            val client = TabWebViewFactory.clientOf(webView)
+            webView.webViewClient = object : WebViewClient() {
+                override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
+                    client.shouldInterceptRequest(view, request)?.let { return it }
+                    if (request.url.host != fixtureHost) return null
+                    return if (request.isForMainFrame) {
+                        WebResourceResponse("text/html", "UTF-8", html.byteInputStream())
+                    } else {
+                        WebResourceResponse("text/plain", "UTF-8", ByteArray(0).inputStream())
+                    }
+                }
+
+                override fun onPageStarted(view: WebView, url: String, favicon: Bitmap?) {
+                    client.onPageStarted(view, url, favicon)
+                }
+
+                override fun onPageFinished(view: WebView, url: String) {
+                    client.onPageFinished(view, url)
+                    if (Uri.parse(url).host == fixtureHost) loaded.countDown()
+                }
+
+                override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
+                    client.onReceivedError(view, request, error)
+                }
+            }
+        }
+        // Normal Browse navigation prepares the saved desktop agent before loading the document.
+        compose.onNodeWithTag("browser-address").performClick()
+        val editor = compose.onNodeWithTag("browser-address-editor", useUnmergedTree = true)
+        editor.performTextReplacement(url)
+        editor.performImeAction()
+        assertTrue("Offline protection document did not finish loading", loaded.await(15, TimeUnit.SECONDS))
+        compose.onNodeWithTag("browser-page-error").assertDoesNotExist()
+    }
+
+    private fun findWebView(view: View): WebView? {
+        if (view is WebView) return view
+        if (view is ViewGroup) for (i in 0 until view.childCount) findWebView(view.getChildAt(i))?.let { return it }
+        return null
+    }
+
     private fun withFixture(block: (SettingsRepository, String, String) -> Unit) {
-        val settings = SettingsRepository(app)
+        val settings = compose.activity.settingsRepository
         val originalBlocking = runBlocking { settings.adblockEnabled.first() }
         val host = "pebble-protection-fixture-${UUID.randomUUID()}.invalid"
         val url = "https://$host/"
         val id = UUID.randomUUID().toString()
-        val database = DbModule.database(app)
+        val database = DbModule.database(compose.activity.applicationContext)
         try {
             runBlocking {
                 settings.set(PrefKeys.AdblockEnabled, true)
                 settings.setSiteDesktop(url, true)
-                database.tabDao().upsert(TabEntity(id = id, url = url, title = "Protection fixture", lastActiveAt = Long.MAX_VALUE))
+                database.tabDao().upsert(TabEntity(id = id, url = "about:blank", lastActiveAt = Long.MAX_VALUE))
                 withTimeout(5_000) { settings.pagePreferences(url).first { it.desktopUa && it.adblockEnabled } }
             }
+            loadOfflinePage(url)
             block(settings, url, host)
         } finally {
             runCatching {

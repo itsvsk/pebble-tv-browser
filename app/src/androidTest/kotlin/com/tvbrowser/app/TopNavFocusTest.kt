@@ -4,6 +4,8 @@ import android.view.KeyEvent
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.assertHasClickAction
 import androidx.compose.ui.test.assertIsFocused
+import androidx.compose.ui.test.hasTestTag
+import androidx.compose.ui.test.isFocused
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.performClick
@@ -86,6 +88,10 @@ class TopNavFocusTest {
         }
         compose.onNodeWithTag("tabs-list-first").performSemanticsAction(SemanticsActions.OnLongClick) { it() }
         compose.onNodeWithText("Close tab").performClick()
+        // Window focus returns asynchronously after the platform dismisses the menu.
+        compose.waitUntil(5_000) {
+            compose.onAllNodes(hasTestTag("tabs-new-tab") and isFocused()).fetchSemanticsNodes().size == 1
+        }
         compose.onNodeWithTag("tabs-new-tab").assertIsFocused()
         compose.onNodeWithText("Reopen tab").assertExists()
 

@@ -81,6 +81,11 @@ jobs:
       fail-fast: false
       matrix:
         api: [24, 34]
+    env:
+      PEBBLE_TV_NAVIGATION_TESTS: com.tvbrowser.app.TopNavFocusTest,com.tvbrowser.app.CursorControllerScrollTest,com.tvbrowser.app.DownloadActionsTest,com.tvbrowser.app.StreamingLayoutTest,com.tvbrowser.app.FullscreenVideoTest,com.tvbrowser.app.NestedWebScrollTest,com.tvbrowser.app.NestedCallbackLifetimeTest,com.tvbrowser.app.ExternalAppLinkTest,com.tvbrowser.app.ResponsiveViewportTest,com.tvbrowser.app.TabMediaPolicyTest,com.tvbrowser.app.BrowserRecoveryTest,com.tvbrowser.app.QolPersistenceTest,com.tvbrowser.app.PageOptionsTest,com.tvbrowser.app.BrowserMediaLifecycleTest,com.tvbrowser.app.TabCacheTest
+      PEBBLE_TV_ADBLOCK_TEST: com.tvbrowser.app.AdblockWebViewTest
+      PEBBLE_TV_PROTECTION_SETTINGS_TEST: com.tvbrowser.app.ProtectionSettingsTest
+      PEBBLE_TV_SHIELD_TEST: com.tvbrowser.app.BrowserProtectionUiTest
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -105,7 +110,7 @@ jobs:
           sudo apt-get install --yes --no-install-recommends xvfb x11-utils pulseaudio pulseaudio-utils \
             libxcb-cursor0 libxcb-icccm4 libxcb-keysyms1 libxcb-xinerama0 libxkbcommon-x11-0
           Xvfb :99 -screen 0 1920x1080x24 -nolisten tcp > "$RUNNER_TEMP/pebble-xvfb.log" 2>&1 &
-          for attempt in {1..20}; do
+          for _ in {1..20}; do
             if DISPLAY=:99 xdpyinfo > /dev/null 2>&1; then break; fi
             sleep 0.5
           done
@@ -136,8 +141,38 @@ jobs:
           script: |
             if [ '${{ matrix.api }}' = 24 ]; then bash .github/scripts/configure-api24-audio.sh; fi
             adb shell dumpsys webviewupdate
-            ./gradlew :app:connectedDebugAndroidTest -Pandroid.testInstrumentationRunnerArguments.class=com.tvbrowser.app.TopNavFocusTest,com.tvbrowser.app.CursorControllerScrollTest,com.tvbrowser.app.DownloadActionsTest,com.tvbrowser.app.StreamingLayoutTest,com.tvbrowser.app.FullscreenVideoTest,com.tvbrowser.app.NestedWebScrollTest,com.tvbrowser.app.NestedCallbackLifetimeTest,com.tvbrowser.app.ExternalAppLinkTest,com.tvbrowser.app.ResponsiveViewportTest,com.tvbrowser.app.TabMediaPolicyTest,com.tvbrowser.app.BrowserRecoveryTest,com.tvbrowser.app.QolPersistenceTest,com.tvbrowser.app.PageOptionsTest,com.tvbrowser.app.BrowserMediaLifecycleTest,com.tvbrowser.app.TabCacheTest,com.tvbrowser.app.AdblockWebViewTest,com.tvbrowser.app.ProtectionSettingsTest,com.tvbrowser.app.BrowserProtectionUiTest --no-daemon --max-workers=2 --stacktrace
+            ./gradlew :app:connectedDebugAndroidTest "-Pandroid.testInstrumentationRunnerArguments.class=${PEBBLE_TV_NAVIGATION_TESTS}${{ matrix.api == 24 && format(',{0},{1},{2}', env.PEBBLE_TV_ADBLOCK_TEST, env.PEBBLE_TV_PROTECTION_SETTINGS_TEST, env.PEBBLE_TV_SHIELD_TEST) || '' }}" --no-daemon --max-workers=2 --stacktrace
+            if [ '${{ matrix.api }}' = 24 ]; then ./gradlew :core:db:connectedDebugAndroidTest --no-daemon --max-workers=2 --stacktrace; fi
+      - name: Save API 34 navigation test reports
+        if: always() && matrix.api == 34
+        run: |
+          report_dir="$RUNNER_TEMP/pebble-api34-navigation"
+          for path in app/build/reports/androidTests app/build/outputs/androidTest-results; do
+            if [ -d "$path" ]; then
+              mkdir -p "$report_dir/$(dirname "$path")"
+              cp -R "$path" "$report_dir/$path"
+            fi
+          done
+      - name: Run protection and database tests on a fresh API 34 emulator
+        # API 34 has disconnected late in the full app run. Start a new guest for the remaining tests.
+        if: ${{ !cancelled() && matrix.api == 34 }}
+        uses: ReactiveCircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2
+        with:
+          api-level: 34
+          target: android-tv
+          arch: x86
+          profile: tv_1080p
+          avd-name: pebble-protection
+          emulator-port: 5556
+          disable-animations: false
+          # Give the protection dialogs an alternate software renderer after gfxstream disconnects.
+          emulator-options: -gpu swangle -feature -Vulkan -no-snapshot -no-boot-anim
+          script: |
+            ./gradlew :app:connectedDebugAndroidTest "-Pandroid.testInstrumentationRunnerArguments.class=$PEBBLE_TV_PROTECTION_SETTINGS_TEST,$PEBBLE_TV_ADBLOCK_TEST,$PEBBLE_TV_SHIELD_TEST" --no-daemon --max-workers=2 --stacktrace
             ./gradlew :core:db:connectedDebugAndroidTest --no-daemon --max-workers=2 --stacktrace
+      - name: Show host diagnostics after an API 34 emulator failure
+        if: failure() && matrix.api == 34
+        run: sudo dmesg --ctime | grep -Ei 'oom|killed process|segfault|qemu|emulator' | tail -80 || true
       - name: Upload emulator test reports
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -146,6 +181,7 @@ jobs:
           path: |
             **/build/reports/androidTests/
             **/build/outputs/androidTest-results/
+            ${{ runner.temp }}/pebble-api34-navigation/
           retention-days: 14
 
   dependencies:
